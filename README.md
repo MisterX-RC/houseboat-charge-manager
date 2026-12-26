@@ -60,6 +60,27 @@ All required - these replace every `states('sensor.xxx')` /
 All of these can be re-pointed later from the integration's "Configure"
 button, without removing/re-adding it.
 
+### Optional: jeroen.nl price forecast
+
+One more field, a plain checkbox, **"Enable jeroen.nl price forecast"**,
+off by default. Nothing to type - the User-Agent jeroen.nl asks for is
+just this repo's own public URL (fixed, not user-configurable). Turning
+it on enables an optional forecast feature built directly into this
+integration (no separate HACS integration, no separate entity): Nordpool
+(or whatever's configured above) stays the sole source of known
+today/tomorrow prices, and jeroen.nl's forecast (fetched on its own
+schedule, independent of the 15-second planning cycle) only extends the
+horizon beyond that, feeding two extra planner behaviours - raising the
+charge target ahead of a forecasted sustained high-price block it
+otherwise wouldn't survive, and holding off starting a fresh session on a
+mediocre price when a meaningfully cheaper forecasted moment is coming (a
+critical-SoC deadline, a voyage-forced charge, and vacation mode always
+override both). See the `[2026.12.0]`/`[2026.12.1]` CHANGELOG entries for
+the full mechanism and the new tunables it adds; `jeroen_client.py`'s own
+docstring covers the fetch schedule and reliability rules. The price card
+(see "Dashboard cards" below) widens to a 3rd day to show this forecast
+once it reaches that far (`[2026.12.2]`).
+
 ## Entities this creates
 
 - **`sensor.<name>_status`** - the main sensor. Its state is the exact same
@@ -79,9 +100,13 @@ button, without removing/re-adding it.
   floor/ceiling, vacation band, flat-block margin/tolerance, calibration
   interval, balance voltage/tolerance/settle time, cooldown
   duration/SoC guard, voyage timing buffers, unplanned-session buffer,
-  session energy cap, and the charging/drawing-power/high-load power
-  thresholds) - see `const.py`'s `NUMBER_DEFINITIONS` for the full list
-  and defaults (all seeded from the original's hardcoded values).
+  session energy cap, the charging/drawing-power/high-load power
+  thresholds, and - only meaningful once the jeroen.nl contact field above
+  is set - the forecast wait-threshold, horizon, high-price-block margin/
+  minimum length, peak-survival buffer/look-back window and maximum
+  forecast age) - see `const.py`'s `NUMBER_DEFINITIONS` for the full list
+  and defaults (all seeded from the original's hardcoded values, the
+  jeroen.nl ones from Timo's own documented rules for that feature).
 
 ## Dashboard cards
 

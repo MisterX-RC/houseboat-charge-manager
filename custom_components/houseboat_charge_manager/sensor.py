@@ -43,6 +43,8 @@ VALUE_SENSORS: tuple[tuple[str, str, str, str | None, str], ...] = (
     ("usable_energy", "Usable energy", "usable_energy", "kWh", "mdi:battery-50"),
     ("dynamic_voyage_charge_hours", "Hours needed to reach full for departure", "dynamic_voyage_charge_hours", "h", "mdi:sail-boat"),
     ("vacation_departure_target_percent", "Vacation departure target", "vacation_departure_target_percent", "%", "mdi:beach"),
+    ("forecast_survival_extra_kwh", "jeroen.nl: peak-survival extra energy", "forecast_survival_extra_kwh", "kWh", "mdi:chart-bell-curve"),
+    ("forecast_cheapest_tail_price", "jeroen.nl: cheapest forecasted price", "forecast_cheapest_tail_price", "EUR/kWh", "mdi:currency-eur"),
 )
 
 

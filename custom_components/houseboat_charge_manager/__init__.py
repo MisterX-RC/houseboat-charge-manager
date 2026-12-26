@@ -53,6 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = HouseboatChargeManagerCoordinator(hass, entry)
     await coordinator.async_load_persisted_state()
+    await coordinator.jeroen.async_start()
 
     device_info = DeviceInfo(
         identifiers={(DOMAIN, entry.entry_id)},
@@ -87,6 +88,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # integration got stuck re-raising "already been setup" instead of
         # retrying and surfacing the actual underlying error). Undo the
         # forward here so a retry starts clean, same as async_unload_entry.
+        coordinator.jeroen.async_stop()
         await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
         hass.data[DOMAIN].pop(entry.entry_id, None)
         raise
@@ -97,6 +99,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}
+    coordinator: HouseboatChargeManagerCoordinator | None = entry_data.get("coordinator")
+    if coordinator is not None:
+        coordinator.jeroen.async_stop()
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
@@ -104,8 +110,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Options changed (an entity was re-pointed) - entities are re-read
-    from entry.data/entry.options on every cycle, so just request a refresh.
+    """Options changed (an entity was re-pointed, or the jeroen.nl contact
+    field was set/changed) - entities are re-read from entry.data/entry.
+    options on every cycle, so just request a refresh; the jeroen.nl client
+    isn't, so it's explicitly rebuilt (see async_rebuild_jeroen_client).
     """
     coordinator: HouseboatChargeManagerCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    await coordinator.async_rebuild_jeroen_client()
     await coordinator.async_request_refresh()

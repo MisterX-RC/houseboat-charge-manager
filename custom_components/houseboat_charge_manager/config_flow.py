@@ -23,6 +23,7 @@ from .const import (
     CONF_CELL_MIN_VOLTAGE_ENTITY,
     CONF_FORCE_FULL_CHARGE_ENTITY,
     CONF_GRID_SWITCH_ENTITY,
+    CONF_JEROEN_FORECAST_ENABLED,
     CONF_LOW_BATTERY_PERCENTAGE_ENTITY,
     CONF_NAME,
     CONF_NOTIFY_TARGETS,
@@ -88,6 +89,12 @@ def _entities_schema(defaults: dict[str, Any]) -> vol.Schema:
         fields[vol.Optional(CONF_NOTIFY_TARGETS, default=notify_default)] = notify_selector
     else:
         fields[vol.Optional(CONF_NOTIFY_TARGETS)] = notify_selector
+    # jeroen.nl forecast - a plain on/off checkbox (2026.12.1), nothing to
+    # type: the User-Agent contact value is this repo's own public URL
+    # (JEROEN_CONTACT_URL in const.py), fixed.
+    fields[vol.Optional(CONF_JEROEN_FORECAST_ENABLED, default=defaults.get(CONF_JEROEN_FORECAST_ENABLED, False))] = (
+        selector.BooleanSelector()
+    )
     return vol.Schema(fields)
 
 

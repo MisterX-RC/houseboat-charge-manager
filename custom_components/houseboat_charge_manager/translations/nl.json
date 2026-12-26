@@ -22,7 +22,8 @@
           "grid_switch_entity": "Walstroom-relais/schakelaar",
           "start_charge_script_entity": "Script: walstroom aankoppelen (optioneel)",
           "stop_charge_script_entity": "Script: walstroom afkoppelen (optioneel)",
-          "notify_targets": "Notificatiedoelen (optioneel, een of meer kiezen)"
+          "notify_targets": "Notificatiedoelen (optioneel, een of meer kiezen)",
+          "jeroen_forecast_enabled": "jeroen.nl-prijsvoorspelling inschakelen (optioneel - zie README/CHANGELOG voor wat dit toevoegt)"
         }
       }
     },
@@ -55,7 +56,8 @@
           "grid_switch_entity": "Walstroom-relais/schakelaar",
           "start_charge_script_entity": "Script: walstroom aankoppelen (optioneel)",
           "stop_charge_script_entity": "Script: walstroom afkoppelen (optioneel)",
-          "notify_targets": "Notificatiedoelen (optioneel, een of meer kiezen)"
+          "notify_targets": "Notificatiedoelen (optioneel, een of meer kiezen)",
+          "jeroen_forecast_enabled": "jeroen.nl-prijsvoorspelling inschakelen (optioneel - zie README/CHANGELOG voor wat dit toevoegt)"
         }
       }
     }

@@ -248,4 +248,5 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
         diag["persisted_store"] = f"could not read store: {err!r}"
     diag["persisted_keys"] = list(logic.PERSISTED_KEYS)
     diag["decision_log"] = _jsonable(list(coordinator.decision_log))
+    diag["jeroen_forecast"] = coordinator.jeroen.diagnostics_status()
     return diag

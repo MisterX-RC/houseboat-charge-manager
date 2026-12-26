@@ -34,11 +34,18 @@ Assistant restart, and calling this function every UPDATE_INTERVAL_SECONDS.
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
 from typing import Any, Callable, Optional
 
 from .const import (
+    DEFAULT_FORECAST_HORIZON_DAYS,
+    DEFAULT_FORECAST_MAX_AGE_HOURS,
+    DEFAULT_FORECAST_NO_CHARGE_ASSUMPTION_HOURS,
+    DEFAULT_FORECAST_PEAK_MIN_HOURS,
+    DEFAULT_FORECAST_PEAK_PRICE_MARGIN_PERCENT,
+    DEFAULT_FORECAST_SURVIVAL_BUFFER_PERCENT,
+    DEFAULT_FORECAST_WAIT_THRESHOLD,
     DEFAULT_FULL_CHARGE_PRICE_MARGIN_PERCENT,
     NUM_BALANCE_SETTLE_MINUTES,
     NUM_BALANCE_VOLTAGE_THRESHOLD,
@@ -51,6 +58,13 @@ from .const import (
     NUM_COOLDOWN_SOC_GUARD_PERCENT,
     NUM_FLAT_BLOCK_MARGIN,
     NUM_FLAT_BLOCK_TOLERANCE,
+    NUM_FORECAST_HORIZON_DAYS,
+    NUM_FORECAST_MAX_AGE_HOURS,
+    NUM_FORECAST_NO_CHARGE_ASSUMPTION_HOURS,
+    NUM_FORECAST_PEAK_MIN_HOURS,
+    NUM_FORECAST_PEAK_PRICE_MARGIN_PERCENT,
+    NUM_FORECAST_SURVIVAL_BUFFER_PERCENT,
+    NUM_FORECAST_WAIT_THRESHOLD,
     NUM_FULL_CHARGE_PRICE_MARGIN_PERCENT,
     NUM_HAS_CHARGE_NEED_THRESHOLD_KWH,
     NUM_HIGH_SHORE_LOAD_THRESHOLD_W,
@@ -424,6 +438,56 @@ def deserialize_prev(stored: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def _forecast_tail_prices(
+    now: datetime, all_price_len: int, max_total_units: int, forecast_rows: list[dict[str, Any]]
+) -> list[float]:
+    """Quarter-indexed forecast prices for the stretch strictly beyond what
+    ``all_price`` already covers (today + tomorrow's real/Nordpool-known
+    prices), up to ``max_total_units`` (``forecast_horizon_days`` worth of
+    15-minute units, counted from today's midnight - the same zero point
+    ``all_price`` itself uses).
+
+    Each ``forecast_rows`` entry is ``{"time_utc": iso-string, "price":
+    float}`` (jeroen_client.py has already resolved known-vs-forecast per
+    quarter). Converted to a unit index the same way everything else here
+    is - via ``_local_midnight``/``_real_minutes_between`` - so it lines up
+    exactly with ``all_price``'s own indexing, DST included.
+
+    Returns a plain list starting at index ``all_price_len``, stopping at
+    the first missing quarter: a gap in the forecast is treated as "the
+    usable forecast ends there", never bridged by guessing across it.
+
+    Note on naive ``now`` (used by this module's own test scripts, see the
+    module docstring): jeroen.nl's timestamps are always UTC-aware: with a
+    naive ``now`` there is no real timezone to convert into, so the UTC
+    wall-clock time is used as-is rather than converted - fine for a
+    synthetic test, not meant to be precise for a genuine non-UTC
+    installation running without tzinfo.
+    """
+    by_unit: dict[int, float] = {}
+    for row in forecast_rows:
+        try:
+            row_dt = datetime.fromisoformat(str(row["time_utc"]).replace("Z", "+00:00"))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if row_dt.tzinfo is None:
+            row_dt = row_dt.replace(tzinfo=timezone.utc)
+        row_local = row_dt.astimezone(now.tzinfo) if now.tzinfo is not None else row_dt.replace(tzinfo=None)
+        unit_idx = round(_real_minutes_between(_local_midnight(now), row_local) / UNIT_MINUTES)
+        price = row.get("price")
+        if not _is_plain_number(price):
+            continue
+        if all_price_len <= unit_idx < max_total_units:
+            by_unit[unit_idx] = float(price)
+
+    tail: list[float] = []
+    idx = all_price_len
+    while idx in by_unit:
+        tail.append(by_unit[idx])
+        idx += 1
+    return tail
+
+
 def compute(
     *,
     now: datetime,
@@ -445,6 +509,8 @@ def compute(
     is_grid_unavailable: bool,
     tunables: dict[str, float],
     prev: dict[str, Any] | None,
+    forecast_rows: list[dict[str, Any]] | None = None,
+    forecast_made_at: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Run one full evaluation cycle. Returns the complete new result dict
     (everything a sensor might want to expose, plus the latches that
@@ -833,6 +899,157 @@ def compute(
         round(((avg_load_w / 1000) / battery_size) * 100, 3) if battery_size > 0 else 0.0
     )
     r["battery_drain_rate_percent_per_hour"] = battery_drain_rate_percent_per_hour
+
+    # ---------------------------------------------------------------
+    # JEROEN.NL FORECAST (2026.12, optional)
+    # ---------------------------------------------------------------
+    # Entirely inactive (every flag below False/None, nothing downstream
+    # changes) whenever forecast_rows is empty/None or the forecast is
+    # stale - the coordinator passes forecast_rows=None outright while
+    # jeroen.nl isn't configured (see jeroen_client.py), so an install that
+    # never sets a contact value behaves exactly as before this feature
+    # existed.
+    forecast_max_age_hours = float(T.get(NUM_FORECAST_MAX_AGE_HOURS, DEFAULT_FORECAST_MAX_AGE_HOURS))
+    forecast_age_hours: Optional[float] = None
+    is_forecast_stale = True
+    if forecast_made_at is not None:
+        try:
+            forecast_age_hours = _real_minutes_between(forecast_made_at, now) / 60
+        except TypeError:
+            forecast_age_hours = None
+        is_forecast_stale = forecast_age_hours is None or forecast_age_hours > forecast_max_age_hours or forecast_age_hours < 0
+    r["forecast_age_hours"] = round(forecast_age_hours, 2) if forecast_age_hours is not None else None
+    r["is_forecast_stale"] = is_forecast_stale
+    is_forecast_available = bool(forecast_rows) and not is_forecast_stale
+    r["is_forecast_available"] = is_forecast_available
+
+    forecast_horizon_days = float(T.get(NUM_FORECAST_HORIZON_DAYS, DEFAULT_FORECAST_HORIZON_DAYS))
+    forecast_tail: list[float] = (
+        _forecast_tail_prices(now, len(all_price), round(forecast_horizon_days * UNITS_PER_DAY), forecast_rows)
+        if is_forecast_available and forecast_rows
+        else []
+    )
+    r["forecast_tail_length"] = len(forecast_tail)
+    extended_price = all_price + forecast_tail
+    # Exposed as its own attribute (2026.12.2) so the price card can draw a
+    # 3rd day: it's already quarter-indexed starting exactly where
+    # `all_price` stops (today + tomorrow's known prices), so whatever the
+    # card doesn't have a real price for - including the rest of tomorrow
+    # when it isn't published yet - is naturally the forecast, with no
+    # separate "is this known or forecast" bookkeeping needed on either
+    # side.
+    r["forecast_tail"] = [round(v, 4) for v in forecast_tail]
+    r["forecast_cheapest_tail_price"] = round(min(forecast_tail), 4) if forecast_tail else None
+
+    # --- "Survive the price peak" (Timo: "Eigenlijk moet hij kijken naar
+    # of hij het red over een hoog prijs blok heen") - raises the charge
+    # target by exactly the shortfall needed to not drop below the low-
+    # battery floor across the next forecasted high-price block, if the
+    # normally-planned charge wouldn't otherwise cover it. A deliberate,
+    # confirmed divergence from ESS Manager's own rule ("een hoge
+    # verwachting zorgt nooit voor extra inkoop nu") - see CHANGELOG.
+    #
+    # "High" is judged against the 14-day average price (a stable,
+    # SoC-independent yardstick), NOT the SoC-dependent price ceiling used
+    # for timing decisions elsewhere - that ceiling moves as the battery
+    # charges/drains, which would make a multi-day-ahead forecasted peak a
+    # moving target.
+    forecast_peak_margin = float(
+        T.get(NUM_FORECAST_PEAK_PRICE_MARGIN_PERCENT, DEFAULT_FORECAST_PEAK_PRICE_MARGIN_PERCENT)
+    ) / 100
+    forecast_high_price_threshold = (
+        price_14d_average * (1 + forecast_peak_margin) if price_14d_average > 0 else None
+    )
+    r["forecast_high_price_threshold"] = (
+        round(forecast_high_price_threshold, 4) if forecast_high_price_threshold is not None else None
+    )
+    forecast_peak_min_units = max(
+        round(float(T.get(NUM_FORECAST_PEAK_MIN_HOURS, DEFAULT_FORECAST_PEAK_MIN_HOURS)) * UNITS_PER_HOUR), 1
+    )
+
+    forecast_peak_start_unit: Optional[int] = None
+    forecast_peak_duration_units: Optional[int] = None
+    forecast_survival_extra_kwh = 0.0
+
+    if forecast_tail and forecast_high_price_threshold is not None and avg_load_w > 0:
+        search_from = max(interval_start_unit, 0)
+        search_to = min(len(extended_price), round(forecast_horizon_days * UNITS_PER_DAY))
+        i = search_from
+        while i < search_to:
+            if extended_price[i] > forecast_high_price_threshold:
+                j = i
+                while j < search_to and extended_price[j] > forecast_high_price_threshold:
+                    j += 1
+                if (j - i) >= forecast_peak_min_units:
+                    forecast_peak_start_unit = i
+                    forecast_peak_duration_units = j - i
+                    break
+                i = j
+            else:
+                i += 1
+
+        if forecast_peak_start_unit is not None:
+            # Energy expected to be in the battery right when the peak
+            # starts, assuming the already-decided target is reached and
+            # then only drained (no further charging) from then on. That
+            # "no further charging" assumption is only realistic for a
+            # bounded look-back (forecast_no_charge_assumption_hours,
+            # default 36h) before the peak - a peak days away is normally
+            # bridged by ordinary day-to-day cheap-window charging on the
+            # days before it, so the drain is counted back from the peak's
+            # own start, capped at that many hours, never from "now" for a
+            # multi-day-distant peak (which would flag harmless everyday
+            # price bumps as a survival risk). A genuinely SUSTAINED
+            # high-price stretch is unaffected by the cap: the block's own
+            # duration (forecast_peak_duration_units) is never shortened,
+            # only how far back the pre-peak drain is counted.
+            units_until_peak = max(forecast_peak_start_unit - interval_start_unit, 0)
+            no_charge_cap_units = round(
+                float(T.get(NUM_FORECAST_NO_CHARGE_ASSUMPTION_HOURS, DEFAULT_FORECAST_NO_CHARGE_ASSUMPTION_HOURS))
+                * UNITS_PER_HOUR
+            )
+            drain_units = min(units_until_peak, no_charge_cap_units)
+            energy_at_peak_start = max(
+                target_charge_level - (avg_load_w / 1000) * (drain_units / UNITS_PER_HOUR), 0.0
+            )
+            usable_at_peak_start = max(energy_at_peak_start - low_battery_energy, 0.0)
+            survival_buffer = 1 + float(
+                T.get(NUM_FORECAST_SURVIVAL_BUFFER_PERCENT, DEFAULT_FORECAST_SURVIVAL_BUFFER_PERCENT)
+            ) / 100
+            energy_needed_for_peak = (
+                (avg_load_w / 1000) * (forecast_peak_duration_units / UNITS_PER_HOUR) * survival_buffer
+            )
+            forecast_survival_extra_kwh = max(round(energy_needed_for_peak - usable_at_peak_start, 2), 0.0)
+
+    r["forecast_peak_start_unit"] = forecast_peak_start_unit
+    r["forecast_peak_duration_units"] = forecast_peak_duration_units
+    r["forecast_survival_extra_kwh"] = forecast_survival_extra_kwh
+    is_forecast_peak_survival_active = forecast_survival_extra_kwh > 0
+    r["is_forecast_peak_survival_active"] = is_forecast_peak_survival_active
+
+    if is_forecast_peak_survival_active:
+        # Re-derives target_charge_percentage/target_charge_level/
+        # charge_kwh/has_charge_need exactly as the CHARGE TARGET section
+        # above first set them (lines computing target_charge_level,
+        # gap_kwh, charge_kwh) - duplicated rather than moved, so this
+        # addition doesn't reorder any existing, already-tuned code. If
+        # that formula ever changes, this copy must change with it.
+        forecast_survival_extra_percent = (
+            (forecast_survival_extra_kwh / battery_size) * 100 if battery_size > 0 else 0.0
+        )
+        bumped_target_charge_percentage = min(100.0, target_charge_percentage + forecast_survival_extra_percent)
+        if bumped_target_charge_percentage > target_charge_percentage:
+            target_charge_percentage = bumped_target_charge_percentage
+            r["target_charge_percentage"] = target_charge_percentage
+            target_charge_level = round(battery_size * (target_charge_percentage / 100), 2)
+            r["target_charge_level"] = target_charge_level
+            gap_kwh = max(round(target_charge_level - battery_energy, 1), 0.0)
+            charge_kwh = gap_kwh if is_voyage_charge_forced else min(gap_kwh, session_cap_kwh)
+            r["charge_kwh"] = charge_kwh
+            has_charge_need = charge_kwh > T[NUM_HAS_CHARGE_NEED_THRESHOLD_KWH]
+            has_no_charge_need = charge_kwh <= 0
+            r["has_charge_need"] = has_charge_need
+            r["has_no_charge_need"] = has_no_charge_need
 
     # ---------------------------------------------------------------
     # CHEAPEST WINDOW SEARCH
@@ -1714,6 +1931,35 @@ def compute(
     r["best_interval_price"] = interval_price[effective_start_index : effective_start_index + planned_charge_time_units]
 
     # ---------------------------------------------------------------
+    # "WAIT FOR A CHEAPER MOMENT" (jeroen.nl forecast, 2026.12, optional)
+    # ---------------------------------------------------------------
+    # Timo's jeroen.nl writeup: forecast causes waiting for a cheaper
+    # moment (>= forecast_wait_threshold, default 1 ct/kWh) when one is
+    # forecasted beyond the known horizon - never extra buying now (that's
+    # the separate peak-survival mechanism above). Computed here (judged
+    # against the live search's own charge_window_average_price/
+    # is_critical_deadline_plan); actually APPLIED further down, in the
+    # state machine's REASON_PLANNED_WINDOW branch only - the one transition
+    # that starts a brand-new, not-yet-charging session on the known
+    # horizon's best price. Never suppresses an already-charging session,
+    # a critical-SoC deadline plan, a voyage-forced charge, vacation mode,
+    # or the critical-SoC fallback start, exactly as Timo confirmed ("de
+    # bestaande kritieke-SoC-deadline en vakantie/vertrek-mechanismen
+    # moeten dit nog steeds overrulen") - each of those already bypasses
+    # is_forecast_wait_active here (it's forced False) or is a separate
+    # state-machine branch this never touches.
+    forecast_wait_threshold = float(T.get(NUM_FORECAST_WAIT_THRESHOLD, DEFAULT_FORECAST_WAIT_THRESHOLD))
+    is_forecast_wait_active = (
+        forecast_tail
+        and r.get("forecast_cheapest_tail_price") is not None
+        and not is_critical_deadline_plan
+        and not is_voyage_charge_forced
+        and not is_vacation_mode
+        and (r["forecast_cheapest_tail_price"] <= charge_window_average_price - forecast_wait_threshold)
+    )
+    r["is_forecast_wait_active"] = bool(is_forecast_wait_active)
+
+    # ---------------------------------------------------------------
     # PRE-START LOCK
     # ---------------------------------------------------------------
     prev_charge_plan_b_start_raw = P.get("charge_plan_b_start_unit")
@@ -2402,7 +2648,13 @@ def compute(
     elif is_vacation_mode and is_vacation_soc_low:
         system_status = STATUS_START_CHARGE
         charge_action_reason = REASON_VACATION_LOW_SOC
-    elif not is_vacation_mode and best_window_starts_now and has_charge_need and is_price_favorable:
+    elif (
+        not is_vacation_mode
+        and best_window_starts_now
+        and has_charge_need
+        and is_price_favorable
+        and not is_forecast_wait_active
+    ):
         system_status = STATUS_START_CHARGE
         charge_action_reason = REASON_PLANNED_WINDOW
     elif not is_vacation_mode and best_window_starts_now and has_charge_need and is_soc_critical:

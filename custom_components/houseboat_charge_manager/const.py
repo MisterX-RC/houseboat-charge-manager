@@ -65,6 +65,26 @@ CONF_START_CHARGE_SCRIPT_ENTITY = "start_charge_script_entity"
 CONF_STOP_CHARGE_SCRIPT_ENTITY = "stop_charge_script_entity"
 CONF_NOTIFY_TARGETS = "notify_targets"
 
+# jeroen.nl price-forecast client (2026.12, optional). A plain on/off
+# checkbox (2026.12.1 - Timo: "Kunnen we niet een vinkje maken die ik
+# aanklik en de integratie doet de rest?") rather than a text field asking
+# for a contact link: the User-Agent jeroen.nl asked for
+# (JEROEN_CONTACT_URL below) is this project's own public GitHub repo -
+# already public (it's manifest.json's own "documentation" URL) and a
+# perfectly standard "+<link>" self-identifier, so there's nothing for the
+# user to type. Off by default: no polling, no forecast_rows ever reach
+# logic.compute(), nothing else changes - same "leaving it off just means
+# that part doesn't run" pattern as the aan/afkoppel scripts above.
+CONF_JEROEN_FORECAST_ENABLED = "jeroen_forecast_enabled"
+DEFAULT_JEROEN_FORECAST_ENABLED = False
+
+# This program's own identifier for jeroen.nl's User-Agent requirement
+# (distinct from ESS Manager's own, separately-approved one) -
+# "<naam>/<versie> (+<link>)". Fixed, not user-configurable: it's just this
+# repo's own public URL, the same one manifest.json already publishes as
+# "documentation".
+JEROEN_CONTACT_URL = "https://github.com/MisterX-RC/houseboat-charge-manager"
+
 # Unique-id suffix for the switch (switch.py) that turns calling the
 # aan/afkoppel scripts (and their notification) on or off without having
 # to clear the script fields in Reconfigure. Defaults to on, so existing
@@ -215,6 +235,60 @@ DEFAULT_VACATION_DEPARTURE_TARGET_DAYS = 15.0
 NUM_VACATION_DEPARTURE_BUFFER_HOURS = "vacation_departure_buffer_hours"
 DEFAULT_VACATION_DEPARTURE_BUFFER_HOURS = 2.0
 
+# ---------------------------------------------------------------------------
+# jeroen.nl price-forecast tunables (2026.12, optional - only used while
+# CONF_JEROEN_FORECAST_ENABLED is on and a fresh-enough forecast is
+# available; see logic.py's "JEROEN.NL FORECAST" section).
+# ---------------------------------------------------------------------------
+# How much cheaper (EUR/kWh) a forecasted moment must be than what's
+# available right now, within the known (today/tomorrow) horizon, before
+# the planner holds off reserving a window and waits for it instead.
+# Default 0.01 (1 ct/kWh) matches jeroen.nl's own documented rule for this.
+NUM_FORECAST_WAIT_THRESHOLD = "forecast_wait_threshold"
+DEFAULT_FORECAST_WAIT_THRESHOLD = 0.01
+
+# How many days of jeroen.nl's forecast (it supplies up to 7) are actually
+# used - further out, forecast quality drops, so this is deliberately less
+# than the full 7 by default.
+NUM_FORECAST_HORIZON_DAYS = "forecast_horizon_days"
+DEFAULT_FORECAST_HORIZON_DAYS = 4.0
+
+# A forecasted quarter counts as part of "a high price block" when its
+# price is more than this percentage above the 14-day average - a stable,
+# SoC-independent yardstick (deliberately NOT the SoC-dependent price
+# ceiling, which shifts as the battery charges/drains and would make a
+# multi-day-ahead peak a moving target).
+NUM_FORECAST_PEAK_PRICE_MARGIN_PERCENT = "forecast_peak_price_margin_percent"
+DEFAULT_FORECAST_PEAK_PRICE_MARGIN_PERCENT = 20.0
+
+# A high-price stretch shorter than this is treated as noise, not a real
+# "block" worth charging extra ahead of.
+NUM_FORECAST_PEAK_MIN_HOURS = "forecast_peak_min_hours"
+DEFAULT_FORECAST_PEAK_MIN_HOURS = 1.0
+
+# Extra safety margin added on top of the bare energy needed to survive a
+# forecasted high-price block (same idea as the unplanned-session buffer).
+NUM_FORECAST_SURVIVAL_BUFFER_PERCENT = "forecast_survival_buffer_percent"
+DEFAULT_FORECAST_SURVIVAL_BUFFER_PERCENT = 10.0
+
+# How far back from a forecasted high-price block's START the "assume no
+# further charging happens before it" projection looks. A peak days away
+# is normally bridged by ordinary day-to-day cheap-window charging in the
+# meantime (the days BEFORE the peak aren't part of it) - without this cap
+# a distant peak would be judged as if the battery only ever drains from
+# right now, which flags harmless everyday price bumps and far-off peaks
+# as a survival risk. A SUSTAINED high-price stretch (no cheap window to
+# recharge during it) is still caught: the cap only shortens how far back
+# the projection looks, it never shortens the peak block itself.
+NUM_FORECAST_NO_CHARGE_ASSUMPTION_HOURS = "forecast_no_charge_assumption_hours"
+DEFAULT_FORECAST_NO_CHARGE_ASSUMPTION_HOURS = 36.0
+
+# A forecast older than this (hours since jeroen.nl's own
+# forecast_made_at_utc) is ignored entirely - mirrors jeroen.nl's own
+# documented staleness rule.
+NUM_FORECAST_MAX_AGE_HOURS = "forecast_max_age_hours"
+DEFAULT_FORECAST_MAX_AGE_HOURS = 30.0
+
 # (key, default, unit, min, max, step, icon, category, name)
 NUMBER_DEFINITIONS: tuple[tuple, ...] = (
     (NUM_BATTERY_SIZE_KWH, DEFAULT_BATTERY_SIZE_KWH, "kWh", 1, 500, 0.5, "mdi:battery-high", "Battery pack size"),
@@ -249,6 +323,13 @@ NUMBER_DEFINITIONS: tuple[tuple, ...] = (
     (NUM_FULL_CHARGE_PRICE_MARGIN_PERCENT, DEFAULT_FULL_CHARGE_PRICE_MARGIN_PERCENT, "%", 0, 100, 1, "mdi:battery-sync", "Full-charge price ceiling margin"),
     (NUM_VACATION_DEPARTURE_TARGET_DAYS, DEFAULT_VACATION_DEPARTURE_TARGET_DAYS, "d", 1, 15, 1, "mdi:calendar-clock", "Vacation departure runway (days)"),
     (NUM_VACATION_DEPARTURE_BUFFER_HOURS, DEFAULT_VACATION_DEPARTURE_BUFFER_HOURS, "h", 0, 12, 0.5, "mdi:timer-sand", "Vacation departure buffer"),
+    (NUM_FORECAST_WAIT_THRESHOLD, DEFAULT_FORECAST_WAIT_THRESHOLD, "€/kWh", 0, 0.2, 0.001, "mdi:clock-alert-outline", "jeroen.nl: wait-for-cheaper threshold"),
+    (NUM_FORECAST_HORIZON_DAYS, DEFAULT_FORECAST_HORIZON_DAYS, "d", 1, 7, 1, "mdi:calendar-range", "jeroen.nl: forecast horizon used"),
+    (NUM_FORECAST_PEAK_PRICE_MARGIN_PERCENT, DEFAULT_FORECAST_PEAK_PRICE_MARGIN_PERCENT, "%", 0, 200, 5, "mdi:chart-bell-curve", "jeroen.nl: high-price block margin above 14d average"),
+    (NUM_FORECAST_PEAK_MIN_HOURS, DEFAULT_FORECAST_PEAK_MIN_HOURS, "h", 0.25, 12, 0.25, "mdi:chart-bell-curve", "jeroen.nl: minimum high-price block length"),
+    (NUM_FORECAST_SURVIVAL_BUFFER_PERCENT, DEFAULT_FORECAST_SURVIVAL_BUFFER_PERCENT, "%", 0, 50, 1, "mdi:shield-check", "jeroen.nl: peak-survival safety buffer"),
+    (NUM_FORECAST_NO_CHARGE_ASSUMPTION_HOURS, DEFAULT_FORECAST_NO_CHARGE_ASSUMPTION_HOURS, "h", 1, 96, 1, "mdi:battery-clock", "jeroen.nl: peak-survival look-back window"),
+    (NUM_FORECAST_MAX_AGE_HOURS, DEFAULT_FORECAST_MAX_AGE_HOURS, "h", 1, 72, 1, "mdi:clock-alert", "jeroen.nl: maximum forecast age"),
 )
 
 # system_status string values - kept identical to the original sensor so

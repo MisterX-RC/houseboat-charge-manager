@@ -22,7 +22,8 @@
           "grid_switch_entity": "Shore power relay/switch",
           "start_charge_script_entity": "Connect shore power script (optional)",
           "stop_charge_script_entity": "Disconnect shore power script (optional)",
-          "notify_targets": "Notification targets (optional, pick one or more)"
+          "notify_targets": "Notification targets (optional, pick one or more)",
+          "jeroen_forecast_enabled": "Enable jeroen.nl price forecast (optional - see README/CHANGELOG for what this adds)"
         }
       }
     },
@@ -55,7 +56,8 @@
           "grid_switch_entity": "Shore power relay/switch",
           "start_charge_script_entity": "Connect shore power script (optional)",
           "stop_charge_script_entity": "Disconnect shore power script (optional)",
-          "notify_targets": "Notification targets (optional, pick one or more)"
+          "notify_targets": "Notification targets (optional, pick one or more)",
+          "jeroen_forecast_enabled": "Enable jeroen.nl price forecast (optional - see README/CHANGELOG for what this adds)"
         }
       }
     }

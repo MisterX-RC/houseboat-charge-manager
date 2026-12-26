@@ -26,6 +26,7 @@ from .const import (
     CONF_CELL_MIN_VOLTAGE_ENTITY,
     CONF_FORCE_FULL_CHARGE_ENTITY,
     CONF_GRID_SWITCH_ENTITY,
+    CONF_JEROEN_FORECAST_ENABLED,
     CONF_LOW_BATTERY_PERCENTAGE_ENTITY,
     CONF_NOTIFY_TARGETS,
     CONF_PRICE_14D_AVERAGE_ENTITY,
@@ -46,6 +47,7 @@ from .const import (
     STORAGE_VERSION,
     UPDATE_INTERVAL_SECONDS,
 )
+from .jeroen_client import JeroenForecastClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -200,6 +202,14 @@ class HouseboatChargeManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.entry = entry
         self._store: Store = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}{STORAGE_KEY_SUFFIX}")
+        # Optional jeroen.nl price-forecast client (2026.12) - owns its own
+        # fetch schedule and persisted state, entirely independent of this
+        # coordinator's own 15-second cycle (see jeroen_client.py). Started/
+        # stopped from __init__.py alongside this coordinator's own setup/
+        # teardown. `enabled` is False (no-op throughout) while the
+        # CONF_JEROEN_FORECAST_ENABLED checkbox is off (the default).
+        jeroen_enabled = bool({**entry.data, **entry.options}.get(CONF_JEROEN_FORECAST_ENABLED, False))
+        self.jeroen = JeroenForecastClient(hass, entry, jeroen_enabled)
         self._prev: dict[str, Any] = {}
         self._number_values: dict[str, float] = {key: default for key, default, *_ in NUMBER_DEFINITIONS}
         # Registered by each HouseboatTunableNumber in number.py once it's
@@ -256,6 +266,20 @@ class HouseboatChargeManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_load_persisted_state(self) -> None:
         stored = await self._store.async_load()
         self._prev = logic.deserialize_prev(stored)
+
+    async def async_rebuild_jeroen_client(self) -> None:
+        """Called from __init__.py's options-update listener. Unlike the
+        re-pointed source entities (read fresh via `_conf` every cycle),
+        the jeroen.nl checkbox is only read once, at `self.jeroen`'s
+        construction - so a change made via Reconfigure needs this to take
+        effect without a full integration reload. Cheap: restarts the
+        5-minute scheduling timer and reloads already-persisted forecast
+        state, no extra network call unless a fetch is actually due.
+        """
+        self.jeroen.async_stop()
+        jeroen_enabled = bool({**self.entry.data, **self.entry.options}.get(CONF_JEROEN_FORECAST_ENABLED, False))
+        self.jeroen = JeroenForecastClient(self.hass, self.entry, jeroen_enabled)
+        await self.jeroen.async_start()
 
     def set_number_value(self, key: str, value: float) -> None:
         """Called by number.py entities when the user changes a tunable."""
@@ -367,6 +391,7 @@ class HouseboatChargeManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         is_vacation_mode = _state_bool(hass, self._conf(CONF_VACATION_MODE_ENTITY))
         is_force_full_charge = _state_bool(hass, self._conf(CONF_FORCE_FULL_CHARGE_ENTITY))
         is_grid_unavailable = _state_unavailable(hass, self._conf(CONF_GRID_SWITCH_ENTITY))
+        forecast_rows, forecast_made_at = self.jeroen.get_forecast_for_compute()
 
         compute_kwargs: dict[str, Any] = {
             "now": now,
@@ -387,6 +412,8 @@ class HouseboatChargeManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "is_force_full_charge": is_force_full_charge,
             "is_grid_unavailable": is_grid_unavailable,
             "tunables": dict(self._number_values),
+            "forecast_rows": forecast_rows,
+            "forecast_made_at": forecast_made_at,
         }
         self.last_compute_kwargs = compute_kwargs
         self.last_compute_prev = self._prev

@@ -28,7 +28,13 @@
  *   houseboat-price-card:  title, height, show_extremes, legend,
  *                          show_history (today's already-finished
  *                          charging sessions, same blue block as the
- *                          planned window - default true),
+ *                          planned window - default true). Chart spans
+ *                          today+tomorrow (48h) normally, widening to a
+ *                          3rd day (72h) whenever the entity's
+ *                          `forecast_tail` attribute reaches that far
+ *                          (jeroen.nl forecast enabled, see README) -
+ *                          drawn dimmer than the real/known prices, with
+ *                          a small label at the boundary between them.
  *                          show_soc (SoC line: real history (solid) up
  *                          to now, projection (dashed) beyond - default
  *                          true), soc_entity (a separate recorder-
@@ -47,12 +53,14 @@
 const UNIT_MS = 15 * 60000;
 const HOUR_MS = 3600000;
 const TWO_DAY_UNITS = (48 * HOUR_MS) / UNIT_MS; // 192 — the price chart's fixed today+tomorrow horizon
+const THREE_DAY_UNITS = (72 * HOUR_MS) / UNIT_MS; // 288 — horizon used once a jeroen.nl forecast reaches beyond tomorrow
 const _formats = {};
 
 const I18N = {
   en: {
     now: "now", per_kwh: "/kWh", cheapest: "cheapest", most_expensive: "most expensive",
     legend_level: "price level", legend_charge: "Charge planned", legend_limit: "Price limit", legend_soc: "SoC (expected)",
+    legend_forecast: "jeroen.nl forecast", forecast_suffix: " (forecast)",
     no_prices: "No prices yet", no_charge: "No charge planned", planned: "planned", running: "running",
     left: (d) => `${d} left`, done: "done", stop: "stop", h: "h", min: "min", ago: (h) => `-${h} h`,
     status_title: "Charge", departure: "Departure",
@@ -62,6 +70,7 @@ const I18N = {
   nl: {
     now: "nu", per_kwh: "/kWh", cheapest: "goedkoopst", most_expensive: "duurst",
     legend_level: "prijsniveau", legend_charge: "Laden gepland", legend_limit: "Prijslimiet", legend_soc: "SoC (verwacht)",
+    legend_forecast: "jeroen.nl-voorspelling", forecast_suffix: " (voorspelling)",
     no_prices: "Nog geen prijzen", no_charge: "Geen laadactie gepland", planned: "gepland", running: "bezig",
     left: (d) => `nog ${d}`, done: "klaar", stop: "stop", h: "u", min: "min", ago: (h) => `-${h} u`,
     status_title: "Charge", departure: "Vertrek",
@@ -291,7 +300,7 @@ class HouseboatPriceCard extends HTMLElement {
     return { entity: "sensor.ess_charge_manager" };
   }
   static get info() {
-    return { name: "Houseboat - Prices", description: "Today's and tomorrow's price, coloured by level, with the planned charge window." };
+    return { name: "Houseboat - Prices", description: "Today's and tomorrow's price, coloured by level, with the planned charge window - plus a 3rd day of jeroen.nl forecast when that's enabled." };
   }
   setConfig(config) {
     if (!config || !config.entity) throw new Error("Choose the houseboat charge-manager sensor (entity)");
@@ -452,8 +461,17 @@ class HouseboatPriceCard extends HTMLElement {
       this._loadSocHistory(socEntity, T0);
     }
     const title = esc(opt.title || this._t("status_title"));
-    const prices = (attrs.all_price || []).map(num);
-    if (!prices.length) {
+    const realPrices = (attrs.all_price || []).map(num);
+    // jeroen.nl forecast tail (2026.12.2, optional): quarter-indexed,
+    // contiguous, starting exactly where `realPrices` stops - whatever
+    // isn't a real/Nordpool-known price yet (the rest of today+tomorrow's
+    // horizon, or all of tomorrow when it isn't published yet) is the
+    // forecast, with no separate bookkeeping needed for which is which
+    // beyond the one split index (`realLen`).
+    const forecastPrices = (attrs.forecast_tail || []).map(num);
+    const realLen = realPrices.length;
+    const prices = realPrices.concat(forecastPrices);
+    if (!realLen && !forecastPrices.length) {
       this.shadowRoot.innerHTML = `<style>${BASE_CSS}</style><ha-card><div class="top"><span class="title">${title}</span></div><div class="dim">${esc(this._t("no_prices"))}</div></ha-card>`;
       return;
     }
@@ -464,9 +482,13 @@ class HouseboatPriceCard extends HTMLElement {
     // with null so the axis/grid always reach 48h out, same as the real
     // ESS Manager price card, instead of the chart shrinking to whatever
     // is currently known and widening again once tomorrow is published.
-    const n = TWO_DAY_UNITS;
-    prices.length = n; // pad (sparse "empty" slots) or truncate to exactly 48h
+    // Widened to a 3rd day (72h) whenever the forecast actually reaches
+    // that far, so a jeroen.nl forecast is visible on the chart instead of
+    // being computed but never shown.
+    const n = forecastPrices.length ? THREE_DAY_UNITS : TWO_DAY_UNITS;
+    prices.length = n; // pad (sparse "empty" slots) or truncate to exactly the horizon
     for (let i = 0; i < n; i++) if (prices[i] === undefined) prices[i] = null;
+    const isForecastIdx = (i) => i >= realLen;
     const T1 = T0 + n * unitMs;
     const cur = clamp(Math.floor((now - T0) / unitMs), 0, n - 1);
     const W = width;
@@ -632,7 +654,7 @@ class HouseboatPriceCard extends HTMLElement {
     const xi = (i) => X0 + i * bw;
     const y = (v) => top + ((hi - v) / (hi - lo)) * H;
     const base = y(0);
-    this._geo = { W, X0, top, H, bottom, bw, xi, y, T0, unitMs, n };
+    this._geo = { W, X0, top, H, bottom, bw, xi, y, T0, unitMs, n, realLen };
     this._prices = prices;
 
     const pmin = Math.max(0, Math.min(...valid));
@@ -690,13 +712,24 @@ class HouseboatPriceCard extends HTMLElement {
     );
     const inWindow = (i) => blockA.inRange(i) || blockB.inRange(i) || historyBlocks.some((b) => b.inRange(i));
     const all = [...Array(n).keys()];
+    const realIdx = all.filter((i) => !isForecastIdx(i));
+    const forecastIdx = all.filter(isForecastIdx);
     const under = blockA.under + blockB.under + historyBlocks.map((b) => b.under).join("");
     const streaks = blockA.streak + blockB.streak + historyBlocks.map((b) => b.streak).join("");
     let labels = blockA.label + blockB.label;
     const bg = "var(--ha-card-background, var(--card-background-color, #1c1e24))";
+    // Mark the boundary where real/Nordpool-known prices stop and the
+    // jeroen.nl forecast starts (dimmer bars from there on, drawn below) -
+    // readable at a glance without having to hover each bar.
+    if (forecastIdx.length) {
+      const boundaryX = clamp(xi(realLen), X0, W);
+      labels += `<span class="dim" style="position:absolute;left:${r1(boundaryX)}px;top:${top}px;font-size:10px;white-space:nowrap;transform:translate(2px,0)">${esc(this._t("legend_forecast"))} →</span>`;
+    }
     // Tomorrow's prices usually aren't published until mid-afternoon - the
-    // chart still reserves the full 48h (see TWO_DAY_UNITS above), so mark
-    // whatever tail is still unknown instead of just leaving it blank.
+    // chart still reserves the full horizon (see TWO_DAY_UNITS/
+    // THREE_DAY_UNITS above), so mark whatever tail is still genuinely
+    // unknown (no real price AND no forecast reaching that far) instead of
+    // just leaving it blank.
     let lastKnown = n - 1;
     while (lastKnown >= 0 && prices[lastKnown] === null) lastKnown--;
     if (lastKnown < n - 1) {
@@ -764,19 +797,26 @@ class HouseboatPriceCard extends HTMLElement {
       ).join("");
     }
     const socLine = socPastLine + socFutureLine;
-    const dayLine = n * unitMs > 26 * HOUR_MS ? nextMidnight(this._hass, T0) : null;
+    // Every midnight crossed by the chart's own horizon gets a separator
+    // line (one for the 2-day view, two once the forecast widens it to
+    // 3 days) instead of just the first one.
+    const dayLines = [];
+    if (n * unitMs > 26 * HOUR_MS) {
+      for (let d = nextMidnight(this._hass, T0); d < T1; d = nextMidnight(this._hass, d)) dayLines.push(d);
+    }
     const svg = `<defs>${grad}</defs>${axis}${under}
-      <path d="${bars(all)}" fill="url(#lvl)" fill-opacity="0.9"/>
+      <path d="${bars(realIdx)}" fill="url(#lvl)" fill-opacity="0.9"/>
+      <path d="${bars(forecastIdx)}" fill="url(#lvl)" fill-opacity="0.4"/>
       <path d="${bars(all.filter(inWindow))}" fill="url(#lvl)"/>
       ${streaks}${limitLine}${socLine}${socAxis}
-      ${dayLine ? `<line x1="${r1(x(dayLine))}" y1="${top - 4}" x2="${r1(x(dayLine))}" y2="${r1(bottom + 8)}" stroke="rgba(127,127,127,.45)"/>` : ""}
+      ${dayLines.map((d) => `<line x1="${r1(x(d))}" y1="${top - 4}" x2="${r1(x(d))}" y2="${r1(bottom + 8)}" stroke="rgba(127,127,127,.45)"/>`).join("")}
       <line x1="${r1(xNow)}" y1="${top - 4}" x2="${r1(xNow)}" y2="${r1(bottom)}" style="stroke:var(--primary-text-color, #e8e8e8)" stroke-width="1.2"/>
       ${prices[cur] !== null ? `<circle cx="${r1(xNow)}" cy="${r1(y(prices[cur]))}" r="4" style="fill:var(--primary-text-color, #e8e8e8);stroke:${bg}" stroke-width="2"/>` : ""}`;
 
     let hours = "";
     for (let h = 0; T0 + h * HOUR_MS < T1; h += 6) {
       const t = T0 + h * HOUR_MS;
-      const isDay = dayLine && Math.abs(t - dayLine) < HOUR_MS;
+      const isDay = dayLines.some((d) => Math.abs(t - d) < HOUR_MS);
       if (h === 0 && !isDay) {
         hours += `<span style="left:${r1(x(t))}px">00</span>`;
         continue;
@@ -795,11 +835,11 @@ class HouseboatPriceCard extends HTMLElement {
         if (iMin === null || prices[i] < prices[iMin]) iMin = i;
         if (iMax === null || prices[i] > prices[iMax]) iMax = i;
       }
-      const when = (i) => `${f.weekday(T0 + i * unitMs)} ${f.time(T0 + i * unitMs)}`;
+      const when = (i) => `${f.weekday(T0 + i * unitMs)} ${f.time(T0 + i * unitMs)}${isForecastIdx(i) ? esc(this._t("forecast_suffix")) : ""}`;
       if (iMin !== null) {
         extremes = `<div class="ext">
-          <span class="xp" style="background:${tint(opt.cheap_color, 0.16)}">${icon("down", opt.cheap_color, 14)}<span class="xl">${esc(this._t("cheapest"))} ${esc(when(iMin))}</span><b>${esc(f.money(prices[iMin]))}</b></span>
-          <span class="xp" style="background:${tint(opt.high_color, 0.16)}">${icon("up", opt.high_color, 14)}<span class="xl">${esc(this._t("most_expensive"))} ${esc(when(iMax))}</span><b>${esc(f.money(prices[iMax]))}</b></span>
+          <span class="xp" style="background:${tint(opt.cheap_color, 0.16)}">${icon("down", opt.cheap_color, 14)}<span class="xl">${esc(this._t("cheapest"))} ${when(iMin)}</span><b>${esc(f.money(prices[iMin]))}</b></span>
+          <span class="xp" style="background:${tint(opt.high_color, 0.16)}">${icon("up", opt.high_color, 14)}<span class="xl">${esc(this._t("most_expensive"))} ${when(iMax)}</span><b>${esc(f.money(prices[iMax]))}</b></span>
         </div>`;
       }
     }
@@ -808,6 +848,7 @@ class HouseboatPriceCard extends HTMLElement {
       <span><i style="background:${tint(opt.buy_color, 0.6)}"></i>${esc(this._t("legend_charge"))}</span>
       ${limitVal !== null ? `<span><i style="width:12px;height:0;border-top:1.5px dashed ${opt.limit_color};border-radius:0"></i>${esc(this._t("legend_limit"))}</span>` : ""}
       ${showSoc ? `<span><i style="width:12px;height:0;border-top:1.8px solid ${opt.soc_color};border-radius:0"></i>${esc(this._t("legend_soc"))}</span>` : ""}
+      ${forecastIdx.length ? `<span><i style="width:12px;background:linear-gradient(90deg, ${opt.cheap_color}, ${opt.mid_color}, ${opt.high_color});opacity:0.45"></i>${esc(this._t("legend_forecast"))}</span>` : ""}
     </div>`;
 
     this.shadowRoot.innerHTML = `<style>${BASE_CSS}</style>
@@ -852,7 +893,8 @@ class HouseboatPriceCard extends HTMLElement {
     cross.innerHTML = `<line x1="${r1(xx)}" y1="${g.top}" x2="${r1(xx)}" y2="${g.bottom}" style="stroke:var(--primary-text-color, #e8e8e8)" stroke-opacity="0.7" stroke-dasharray="3 3"/>${
       p === null ? "" : `<circle cx="${r1(xx)}" cy="${r1(g.y(p))}" r="4" style="fill:var(--primary-text-color, #e8e8e8)" stroke="rgba(0,0,0,.5)" stroke-width="1.5"/>`
     }`;
-    let html = `<div class="row"><b>${esc(f.dayLabel(t))} · ${esc(f.time(t))}–${esc(f.time(t + g.unitMs))}</b></div>`;
+    const isForecast = g.realLen !== undefined && i >= g.realLen;
+    let html = `<div class="row"><b>${esc(f.dayLabel(t))} · ${esc(f.time(t))}–${esc(f.time(t + g.unitMs))}${isForecast ? esc(this._t("forecast_suffix")) : ""}</b></div>`;
     if (p !== null) html += `<div class="row"><span class="k">${esc(this._t("per_kwh"))}</span><b>${esc(f.money(p))}</b></div>`;
     tip.innerHTML = html;
     tip.style.display = "flex";

@@ -13,6 +13,117 @@ Versions are **year.month.release**, like ESS Manager's own (as of
 the releases in that month from 0 - `2026.10.0`, `2026.10.1`, ...,
 `2026.11.0`.
 
+## [2026.12.2] - 2026-12-26
+
+### Added
+- **Price card: a 3rd day, showing the jeroen.nl forecast.** Timo: "Breid
+  ook de prijskaart uit met een 3e dag waarop de voorspelling te zien is,
+  Als de prijzen van morgen nog niet bekend zijn dan is dat ook de
+  voorspelling." The chart used to always reserve a fixed today+tomorrow
+  (48h) window; it now widens to 72h whenever the jeroen.nl forecast
+  reaches that far (new `forecast_tail` attribute, the exact same
+  quarter-indexed list `logic.py` already computed internally for
+  survive-the-peak/wait-for-cheaper, now also exposed for the card). The
+  card simply appends the forecast tail right after the real/Nordpool-known
+  prices (`all_price`) - whatever isn't a known price yet is the forecast,
+  which naturally covers the rest of tomorrow too on a day it hasn't been
+  published yet, exactly as asked, with no separate "is this known or
+  forecast" logic needed. Forecast bars are drawn at reduced opacity with
+  a small "jeroen.nl-voorspelling →" label at the boundary, get their own
+  legend swatch, and are marked "(voorspelling)" in the tooltip and in the
+  cheapest/most-expensive badges when the extreme falls in that range. With
+  the forecast off/unavailable the chart is unchanged (still 48h, same as
+  before this version).
+
+## [2026.12.1] - 2026-12-26
+
+### Changed
+- **jeroen.nl forecast is now a plain on/off checkbox, not a text field.**
+  Timo: "Dus ik moet zelf een link adres invullen? Kunnen we niet een
+  vinkje maken die ik aanklik en de integratie doet de rest?" The
+  "jeroen.nl forecast contact link/address" field asked for a value with
+  nothing for the user to meaningfully choose - jeroen.nl's User-Agent
+  requirement just needs *some* public, stable self-identifying link, and
+  this project already has one: its own GitHub repo (the same URL
+  `manifest.json` already publishes as `documentation`). The config field
+  is now **"Enable jeroen.nl price forecast"** (`jeroen_forecast_enabled`,
+  off by default) and the User-Agent's contact portion is a fixed constant
+  (`JEROEN_CONTACT_URL` in `const.py`) - nothing to type, nothing sent
+  anywhere beyond what was already public. No behaviour change beyond the
+  setup step itself.
+
+## [2026.12.0] - 2026-12-26
+
+### Added
+- **jeroen.nl price-forecast, built directly into the integration.** Timo
+  already uses jeroen.nl's forecast (p10/p50/p90, up to 7 days ahead) in his
+  separate ESS Manager integration and wanted it here too - discussed first,
+  per his standing "bespreek eerst met mij hoe dit in dit programma past,
+  voordat je iets bouwt": "Ik wil dat de jeroen.nl gewoon ingebouwd zit in de
+  houseboat manager, waarom zou hij er sowieso los van moeten?" So this is
+  NOT a separate HACS integration or entity - a new optional config field,
+  **"jeroen.nl forecast contact link/address"** (`jeroen_forecast_contact`,
+  `config_flow.py`/`jeroen_client.py`), left empty by default. With it set,
+  a new `JeroenForecastClient` polls `https://jeroen.nl/mcp` (JSON-RPC 2.0,
+  no API key) on its own schedule - entirely independent of the 15-second
+  planning cycle, since a fetch can take up to ~60s and must never delay a
+  charge decision - learning jeroen.nl's usual publish time(s) from the last
+  7 days and otherwise falling back to hourly/3-hourly polling, per Timo's
+  own documented rules for this (already in production in ESS Manager).
+  Never overwrites a good cached response with a failed one; a forecast
+  older than the new **"jeroen.nl: maximum forecast age"** tunable (default
+  30h, mirrors jeroen.nl's own rule) is ignored entirely. The User-Agent
+  (`<naam>/<versie> (+<contact>)`) is this program's own, separately
+  approved by jeroen.nl - distinct from ESS Manager's. Nordpool (or whatever
+  is already configured) remains the sole source of known today/tomorrow
+  prices, unchanged; the forecast only ever extends the horizon BEYOND that,
+  never replaces it. Diagnostics gained a `jeroen_forecast` section (last
+  fetch time/age, failures, learned publish times).
+- **"Survive the price peak."** Timo: "Eigenlijk moet hij kijken naar of hij
+  het red over een hoog prijs blok heen." Every cycle, if the forecast shows
+  an upcoming high-price block (price above the 14-day average by the new
+  **"jeroen.nl: high-price block margin"** tunable, default +20% - a stable,
+  SoC-independent yardstick, not the SoC-dependent price ceiling used for
+  timing elsewhere, which would make a multi-day-ahead peak a moving
+  target) lasting at least **"jeroen.nl: minimum high-price block length"**
+  (default 1h), the planner checks whether the normally-planned charge
+  target would leave enough energy (plus the **"jeroen.nl: peak-survival
+  safety buffer"**, default +10%) to stay above the low-battery floor across
+  it - projected back from the peak's own start, capped at **"jeroen.nl:
+  peak-survival look-back window"** (default 36h), so a peak days away isn't
+  judged as if the battery only ever drains from right now (it's normally
+  topped up by ordinary day-to-day charging in the meantime - a genuinely
+  SUSTAINED high-price stretch is unaffected by the cap, only how far back
+  the pre-peak drain is counted). If not, the charge target is raised by
+  exactly the shortfall (capped at 100%) - new attributes
+  `forecast_survival_extra_kwh`, `forecast_peak_start_unit`/
+  `_duration_units`, `is_forecast_peak_survival_active`. This is a
+  deliberate divergence from jeroen.nl's own documented ESS Manager rule
+  ("een hoge verwachting zorgt nooit voor extra inkoop nu") - confirmed with
+  Timo directly: "Dat klopt, De ESS manager werkt met andere inkoop
+  strategie enz." The two programs are intentionally allowed to disagree.
+- **"Wait for a cheaper moment."** When the forecast shows a moment beyond
+  the known today/tomorrow horizon at least **"jeroen.nl: wait-for-cheaper
+  threshold"** (default 1 ct/kWh, matching jeroen.nl's own documented rule)
+  cheaper than what the live search currently finds, the planner holds off
+  actually starting a brand-new charge session on today's best price -
+  `system_status` reads "Wait for start" instead of "Start charge" for
+  exactly that one transition (`REASON_PLANNED_WINDOW`). Never overrides an
+  already-charging session, a critical-SoC deadline plan, a voyage-forced
+  charge, vacation mode, or the critical-SoC fallback start - each of those
+  bypasses this entirely, confirmed with Timo as a hard requirement. New
+  attribute `is_forecast_wait_active`.
+- New **"jeroen.nl: forecast horizon used"** tunable (default 4 of the 7
+  days jeroen.nl supplies - forecast quality drops further out) and two new
+  standalone sensors (peak-survival extra energy, cheapest forecasted
+  price).
+- With no contact value configured, every part of this feature is a no-op -
+  `forecast_rows` never reaches `logic.compute()`, every new attribute
+  reads `False`/`None`, nothing else changes. Verified against a full
+  regression pass with the forecast absent, plus dedicated scenarios for
+  both new mechanisms, the deadline/voyage/vacation override paths, a
+  stale forecast, and a timezone-aware multi-day run.
+
 ## [2026.11.6] - 2026-11-25
 
 ### Changed
